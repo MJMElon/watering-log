@@ -19,11 +19,32 @@ function newSecret(): string {
 function secretKey(): string {
   return newSecret() || Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
 }
-function carriesSecret(req: Request): boolean {
-  const keys = [newSecret(), Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || ''].filter((k) => k.length > 0);
+// The key the caller presented: apikey first, else a Bearer token.
+function presentedKey(req: Request): string {
   const api = req.headers.get('apikey') || '';
+  if (api) return api;
   const auth = req.headers.get('Authorization') || '';
-  return keys.some((k) => api === k || auth === 'Bearer ' + k);
+  return auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : '';
+}
+
+// True when the caller holds a secret key. A key the function itself was
+// given is accepted at once; any other is put to Auth with an admin-only
+// question, which only a secret (or legacy service_role) key can answer.
+// That is what tells a secret key from the publishable one, which is public.
+async function carriesSecret(req: Request): Promise<boolean> {
+  const got = presentedKey(req);
+  if (!got) return false;
+  const known = [newSecret(), Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || ''].filter((k) => k.length > 0);
+  if (known.includes(got)) return true;
+  if (got.startsWith('sb_publishable_')) return false;
+  const headers: Record<string, string> = { apikey: got };
+  if (got.startsWith('eyJ')) headers['Authorization'] = 'Bearer ' + got;
+  try {
+    const r = await fetch(Deno.env.get('SUPABASE_URL') + '/auth/v1/admin/users?page=1&per_page=1', { headers });
+    return r.ok;
+  } catch (_) {
+    return false;
+  }
 }
 
 // https://<ref>.supabase.co/storage/v1/object/public/watering-photos/folder/file.jpg -> folder/file.jpg
@@ -36,7 +57,7 @@ function extractPath(url: string | null): string | null {
 }
 
 Deno.serve(async (req) => {
-  if (!carriesSecret(req)) {
+  if (!(await carriesSecret(req))) {
     return new Response(JSON.stringify({ error: 'not allowed' }), { status: 401 });
   }
   try {
